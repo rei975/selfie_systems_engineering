@@ -15,7 +15,11 @@ C\* Symbols: `integer`, `character`, `string`, `identifier`, `,`, `;`, `(`, `)`,
 with:
 
 ```
-integer    = digit { digit } .
+integer    = decimal | hexadecimal .
+
+decimal    = digit { digit } .
+
+hexadecimal= ( "0x" | "0X" ) hexdigit { hexdigit } .
 
 character  = "'" printable_character "'" .
 
@@ -77,3 +81,18 @@ call       = identifier "(" [ expression { "," expression } ] ")" .
 
 return     = "return" [ expression ] .
 ```
+
+Assembly Grammar:
+
+```
+assembly    = { opcode register_list | directive } .
+
+opcode      = "lui" | "addi" | "ld" | "sd" | "add" | "sub" | "mul" | "divu" | "remu" | "sltu" | "beq" | "jal" | "jalr" | "ecall" .
+
+register_list = register { "," register | "," integer | "," offset } .
+
+register    = "zero" | "ra" | "sp" | "gp" | "tp" | "t0" | ... | "t2" | "s0" | "s1" | "a0" | ... | "a7" | "s2" | ... | "s11" | "t3" | ... | "t6" .
+
+offset      = integer "(" register ")" .
+
+directive   = "." "8byte" integer .
