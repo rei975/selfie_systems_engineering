@@ -705,12 +705,13 @@ void type_warning(uint64_t expected, uint64_t found);
 
 void compile_cstar(); // grammar top symbol, parser entry
 void compile_assembly();
-void compile_r_format();
-void compile_i_format();
+void compile_r_format(uint64_t instruction);
+void compile_i_format(uint64_t instruction);
 void compile_s_format();
 void compile_u_format();
 void compile_b_format();
 void compile_j_format();
+uint64_t identifier_to_register();
 
 uint64_t* compile_variable(char* variable, uint64_t type, uint64_t offset); // returns variable entry
 
@@ -4171,8 +4172,18 @@ void get_symbol() {
             symbol = SYM_ELLIPSIS;
           } else
             syntax_error_expected_character(CHAR_DOT);
+        } else if (character == '8'){
+            get_character(); // 'b'
+            get_character(); // 'y'
+            get_character(); // 't'
+            get_character(); // 'e'
+
+            get_character();
+
+            symbol = SYM_IDENTIFIER;
+            identifier = ".8byte";
         } else
-          identifier = ".8byte";
+          syntax_error_expected_character(CHAR_DOT);
       } else {
         print_line_number("syntax error", line_number);
         printf("found unknown character ");
@@ -4683,42 +4694,55 @@ void compile_cstar() {
 }
 
 void compile_assembly() {
+
   while (symbol != SYM_EOF) {
     // synchronizing on strong symbols in case of syntax errors
     if (string_compare(identifier, ".8byte")) { // directive
       get_symbol();
-      get_required_symbol(SYM_INTEGER); 
+
+      if (symbol == SYM_INTEGER) {
+        store_data(data_size, literal); 
+        data_size = data_size + WORDSIZE;
+      } else
+        syntax_error_expected_symbol(SYM_INTEGER);
+
+      get_symbol();
     } else if (string_compare(identifier, "lui")) { // opcode register_list
       compile_u_format();
     } else if (string_compare(identifier, "addi")) {
-      compile_i_format();
+      compile_i_format(ADDI);
     } else if (string_compare(identifier, "ld")) {
-      compile_i_format();
+      compile_i_format(LOAD);
     } else if (string_compare(identifier, "sd")) {
       compile_s_format();
     } else if (string_compare(identifier, "add")) {
-      compile_r_format();
+      compile_r_format(ADD);
     } else if (string_compare(identifier, "sub")) {
-      compile_r_format();
+      compile_r_format(SUB);
     } else if (string_compare(identifier, "mul")) {
-      compile_r_format();
+      compile_r_format(MUL);
     } else if (string_compare(identifier, "divu")) {
-      compile_r_format();
+      compile_r_format(DIVU);
     } else if (string_compare(identifier, "remu")) {
-      compile_r_format();
+      compile_r_format(REMU);
     } else if (string_compare(identifier, "sltu")) {
-      compile_r_format();
+      compile_r_format(SLTU);
     } else if (string_compare(identifier, "beq")) {
       compile_b_format();
     } else if (string_compare(identifier, "jal")) {
       compile_j_format();
     } else if (string_compare(identifier, "jalr")) {
-      compile_i_format();
+      compile_i_format(JALR);
     } else if (string_compare(identifier, "ecall")) {
+      emit_ecall();
+      
       get_symbol();
-    } else if (string_compare(identifier, "nop")) {
+    } else if (string_compare(identifier, "nop")) { // nop = addi zero, zero, 0
+      emit_nop();
+
       get_symbol();
-    } else {  // t0,0x10 (missing instruction)
+    } else {  // for example t0,0x10 (missing instruction)
+      number_of_syntax_errors = number_of_syntax_errors + 1;
       syntax_error_message("missing instruction!");
 
       exit(EXITCODE_PARSERERROR);
@@ -4726,73 +4750,213 @@ void compile_assembly() {
   }
 }
 
-void compile_r_format() { // identifier = add, sub, mul, divu, remu, sltu  (add t0,gp,t0)
+void compile_r_format(uint64_t instruction) { // instruction = {add, sub, mul, divu, remu, sltu}  (instruction rd,rs1,rs2)
+  uint64_t rd;
+  uint64_t rs1;
+  uint64_t rs2;
+
   get_symbol();
+  rd = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  rs1 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  rs2 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
+
+  if (instruction == ADD)
+    emit_add(rd, rs1, rs2);
+  else if (instruction == SUB)
+    emit_sub(rd, rs1, rs2);
+  else if (instruction == MUL)
+    emit_mul(rd, rs1, rs2);
+  else if (instruction == DIVU)
+    emit_divu(rd, rs1, rs2);
+  else if (instruction == REMU)
+    emit_remu(rd, rs1, rs2);
+  else if (instruction == SLTU)
+    emit_sltu(rd, rs1, rs2);
 }
 
-void compile_i_format() { // identifier = addi, ld, jalr  (addi t0,sp,16 ld t1,-64(gp), jalr zero,0(ra))
-  if (string_compare(identifier, "ld")) {
+void compile_i_format(uint64_t instruction) { // instruction = {addi, ld, jalr}  (addi rd,rs1,imm | ld rd,imm(rs1) | jalr rd,imm(rs1))
+  uint64_t rd;
+  uint64_t rs1;
+  uint64_t imm;
+
+  if (instruction == LOAD) {
     get_symbol();
+    rd = identifier_to_register();
     get_required_symbol(SYM_IDENTIFIER);
     get_required_symbol(SYM_COMMA);
+    imm = literal;
     get_required_symbol(SYM_INTEGER);
     get_required_symbol(SYM_LPARENTHESIS);
+    rs1 = identifier_to_register();
     get_required_symbol(SYM_IDENTIFIER);
     get_required_symbol(SYM_RPARENTHESIS);
-  } else if (string_compare(identifier, "jalr")) {
+
+    emit_load(rd, rs1, imm);
+  } else if (instruction == JALR) {
     get_symbol();
+    rd = identifier_to_register();
     get_required_symbol(SYM_IDENTIFIER);
     get_required_symbol(SYM_COMMA);
+    imm = literal;
     get_required_symbol(SYM_INTEGER);
     get_required_symbol(SYM_LPARENTHESIS);
+    rs1 = identifier_to_register();
     get_required_symbol(SYM_IDENTIFIER);
     get_required_symbol(SYM_RPARENTHESIS);
-  } else if (string_compare(identifier, "addi")) {
+
+    emit_jalr(rd, rs1, imm * INSTRUCTIONSIZE);
+  } else if (instruction == ADDI) {
     get_symbol();
-    get_required_symbol(SYM_IDENTIFIER);
-    get_required_symbol(SYM_COMMA); //imm
+    rd = identifier_to_register();
     get_required_symbol(SYM_IDENTIFIER);
     get_required_symbol(SYM_COMMA);
+    rs1 = identifier_to_register();
+    get_required_symbol(SYM_IDENTIFIER);
+    get_required_symbol(SYM_COMMA);
+    imm = literal;
     get_required_symbol(SYM_INTEGER);
+
+    emit_addi(rd, rs1, imm);
   }
 }
 
-void compile_s_format() { //identifier = sd (sd t0,0(sp))
+void compile_s_format() { // instruction = sd (sd rs1,imm(rs2))
+  uint64_t rs1;
+  uint64_t imm;
+  uint64_t rs2;
+
   get_symbol();
+  rs1 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  imm = literal;
   get_required_symbol(SYM_INTEGER);
   get_required_symbol(SYM_LPARENTHESIS);
+  rs2 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_RPARENTHESIS);
+
+  emit_store(rs2, imm, rs1);
 }
 
-void compile_u_format() { // identifier = lui (lui t0,0xFFFFF)
+void compile_u_format() { // instruction = lui (lui rd,imm)
+  uint64_t rd;
+  uint64_t imm;
+
   get_symbol();
+  rd = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  imm = literal;
   get_required_symbol(SYM_INTEGER);
+
+  emit_lui(rd, sign_extend(imm, 20));
 }
 
-void compile_b_format() { // identifier = beq (beq t0,zero,20)
+void compile_b_format() { // instruction = beq (beq rs1,rs2,imm)
+  uint64_t rs1;
+  uint64_t rs2;
+  uint64_t imm;
+
   get_symbol();
+  rs1 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  rs2 = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  imm = literal;
   get_required_symbol(SYM_INTEGER);
+
+  emit_beq(rs1, rs2, imm * INSTRUCTIONSIZE);
 }
 
-void compile_j_format() { // jal (jal ra,44204)
+void compile_j_format() { // instruction = jal (jal rd,imm)
+  uint64_t rd;
+  uint64_t imm;
+
   get_symbol();
+  rd = identifier_to_register();
   get_required_symbol(SYM_IDENTIFIER);
   get_required_symbol(SYM_COMMA);
+  imm = literal;
   get_required_symbol(SYM_INTEGER);
+
+  emit_jal(rd, imm * INSTRUCTIONSIZE);
+}
+
+uint64_t identifier_to_register() {
+  if (string_compare(identifier, "zero"))
+    return REG_ZR;
+  else if (string_compare(identifier, "ra"))
+    return REG_RA;
+  else if (string_compare(identifier, "sp"))
+    return REG_SP;
+  else if (string_compare(identifier, "gp"))
+    return REG_GP;
+  else if (string_compare(identifier, "tp"))
+    return REG_TP;
+  else if (string_compare(identifier, "t0"))
+    return REG_T0;
+  else if (string_compare(identifier, "t1"))
+    return REG_T1;
+  else if (string_compare(identifier, "t2"))
+    return REG_T2;
+  else if (string_compare(identifier, "s0"))
+    return REG_S0;
+  else if (string_compare(identifier, "s1"))
+    return REG_S1;
+  else if (string_compare(identifier, "a0"))
+    return REG_A0;
+  else if (string_compare(identifier, "a1"))
+    return REG_A1;
+  else if (string_compare(identifier, "a2"))
+    return REG_A2;
+  else if (string_compare(identifier, "a3"))
+    return REG_A3;
+  else if (string_compare(identifier, "a4"))
+    return REG_A4;
+  else if (string_compare(identifier, "a5"))
+    return REG_A5;
+  else if (string_compare(identifier, "a6"))
+    return REG_A6;
+  else if (string_compare(identifier, "a7"))
+    return REG_A7;
+  else if (string_compare(identifier, "s2"))
+    return REG_S2;
+  else if (string_compare(identifier, "s3"))
+    return REG_S3;
+  else if (string_compare(identifier, "s4"))
+    return REG_S4;
+  else if (string_compare(identifier, "s5"))
+    return REG_S5;
+  else if (string_compare(identifier, "s6"))
+    return REG_S6;
+  else if (string_compare(identifier, "s7"))
+    return REG_S7;
+  else if (string_compare(identifier, "s8"))
+    return REG_S8;
+  else if (string_compare(identifier, "s9"))
+    return REG_S9;
+  else if (string_compare(identifier, "s10"))
+    return REG_S10;
+  else if (string_compare(identifier, "s11"))
+    return REG_S11;
+  else if (string_compare(identifier, "t3"))
+    return REG_T3;
+  else if (string_compare(identifier, "t4"))
+    return REG_T4;
+  else if (string_compare(identifier, "t5"))
+    return REG_T5;
+  else if (string_compare(identifier, "t6"))
+    return REG_T6;
+
+  exit(EXITCODE_PARSERERROR);
 }
 
 uint64_t* compile_variable(char* variable, uint64_t type, uint64_t offset) {
@@ -9959,26 +10123,18 @@ void selfie_assemble() {
   data_binary = zmalloc(MAX_DATA_SIZE);
   code_line_number = zmalloc(MAX_CODE_SIZE / INSTRUCTIONSIZE * sizeof(uint64_t));
   data_line_number = zmalloc(MAX_DATA_SIZE / WORDSIZE * sizeof(uint64_t));
-  reset_symbol_tables();
+
   reset_binary_counters();
 
-  emit_program_entry();
-
-  emit_exit();
-  emit_read();
-  emit_write();
-  emit_open();
-  emit_malloc();
-  emit_switch();
-
-  assembly_name = get_argument();
+  source_name = get_argument();
+  binary_name = source_name;
 
   // assert: source_name is mapped and not longer than MAX_FILENAME_LENGTH
 
-  source_fd = open_read_only(assembly_name);
+  source_fd = open_read_only(source_name);
 
   if (signed_less_than(source_fd, 0)) {
-    printf("%s: could not open input file %s\n", selfie_name, assembly_name);
+    printf("%s: could not open input file %s\n", selfie_name, source_name);
 
     exit(EXITCODE_IOERROR);
   }
@@ -9986,6 +10142,32 @@ void selfie_assemble() {
   reset_parser();
 
   compile_assembly();
+  
+  // code segment starts at PK_CODE_START
+  code_start = PK_CODE_START;
+
+  // start of data segment is page-aligned for clarity
+  data_start = round_up(code_start + code_size, PAGESIZE);
+
+  printf("%s: --------------------------------------------------------------------------------\n", selfie_name);
+  printf("%s: %lu characters read in %lu lines and %lu comments\n", selfie_name,
+    number_of_read_characters,
+    line_number,
+    number_of_comments);
+
+  printf("%s: with %lu(%lu.%.2lu%%) characters in %lu actual symbols\n", selfie_name,
+    number_of_read_characters - number_of_ignored_characters,
+    percentage_format_integral_2(number_of_read_characters, number_of_read_characters - number_of_ignored_characters),
+    percentage_format_fractional_2(number_of_read_characters, number_of_read_characters - number_of_ignored_characters),
+    number_of_scanned_symbols);
+
+  if (number_of_syntax_errors != 0) {
+    printf("%s: encountered %lu syntax errors while compiling %s - omitting output\n",
+      selfie_name,
+      number_of_syntax_errors,
+      source_name);
+    exit(EXITCODE_SYNTAXERROR);
+  }
 }
 
 // -----------------------------------------------------------------
@@ -12518,7 +12700,7 @@ uint64_t no_or_bad_or_more_arguments(uint64_t exit_code) {
 }
 
 void print_synopsis(char* extras) {
-  printf("%s { -c { source } | -o binary | ( -s | -S ) assembly | -l binary }%s\n", selfie_name, extras);
+  printf("%s { -c { source } | -o binary | ( -s | -S ) assembly | -a assembly | -l binary }%s\n", selfie_name, extras);
 }
 
 // -----------------------------------------------------------------
@@ -12655,12 +12837,12 @@ int main(int argc, char** argv) {
 
   init_selfie((uint64_t) argc, (uint64_t*) argv);
 
-  printf("selfie: This is Rei Kacani's Selfie!\n");
-
   init_library();
   init_system();
   init_target();
   init_kernel();
+
+  printf("selfie: This is Rei Kacani's Selfie!\n");
 
   exit_code = selfie(0);
 
