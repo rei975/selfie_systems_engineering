@@ -2401,7 +2401,9 @@ uint64_t handle_timer(uint64_t* context);
 uint64_t handle_exception(uint64_t* context);
 
 uint64_t mipster(uint64_t* to_context);
+uint64_t mipsterOS(uint64_t* contexts, uint64_t num_contexts);
 uint64_t hypster(uint64_t* to_context);
+uint64_t hypsterOS(uint64_t* contexts, uint64_t num_contexts);
 
 uint64_t mixter(uint64_t* to_context, uint64_t mix);
 
@@ -2410,6 +2412,7 @@ uint64_t minster(uint64_t* to_context);
 uint64_t mobster(uint64_t* to_context);
 
 uint64_t selfie_run(uint64_t machine);
+uint64_t selfie_run_OS(uint64_t machine);
 
 // ------------------------ GLOBAL CONSTANTS -----------------------
 
@@ -12426,6 +12429,51 @@ uint64_t mipster(uint64_t* to_context) {
   }
 }
 
+uint64_t mipsterOS(uint64_t* contexts, uint64_t num_contexts) {
+  uint64_t timeout;
+  uint64_t i;
+  uint64_t* from_context;
+
+  timeout = TIMESLICE;
+
+  i = 0;
+  while (1) {
+    current_context = (uint64_t*) *(contexts + i);
+
+    from_context = mipster_switch(current_context, timeout);
+
+    if (get_parent(from_context) != MY_CONTEXT) {
+      // dispatch exception handling to parent
+      current_context = get_parent(from_context);
+
+      timeout = TIMEROFF;
+    } else if (handle_exception(from_context) == EXIT) {
+      delete_context(from_context, from_context);
+      
+      // remove the process from the list
+      while (i < num_contexts - 1) {
+        *(contexts + i) = (uint64_t) *(contexts + i + 1);
+
+        i = i + 1;
+      }
+
+      num_contexts = num_contexts - 1;
+
+      if (num_contexts == 0)
+        return get_exit_code(from_context);
+
+      // Adjust the index to avoid overflow after process removal
+      if (i >= num_contexts)
+        i = 0;
+    } else {
+      // Scheduler logic: move to the next context in using round-robin scheduler
+      i = (i + 1) % num_contexts;
+
+      timeout = TIMESLICE;
+    }
+  }
+}
+
 uint64_t hypster(uint64_t* to_context) {
   uint64_t* from_context;
 
@@ -12437,6 +12485,46 @@ uint64_t hypster(uint64_t* to_context) {
     else
       // TODO: scheduler should go here
       to_context = from_context;
+  }
+}
+
+uint64_t hypsterOS(uint64_t* contexts, uint64_t num_contexts) {
+  uint64_t timeout;
+  uint64_t i;
+  uint64_t* from_context;
+
+  timeout = TIMESLICE;
+
+  i = 0;
+  while (1) {
+    current_context = (uint64_t*) *(contexts + i);
+
+    from_context = mipster_switch(current_context, timeout);
+
+    if (handle_exception(from_context) == EXIT) {
+      delete_context(from_context, from_context);
+      
+      // remove the process from the list
+      while (i < num_contexts - 1) {
+        *(contexts + i) = (uint64_t) *(contexts + i + 1);
+
+        i = i + 1;
+      }
+
+      num_contexts = num_contexts - 1;
+
+      if (num_contexts == 0)
+        return get_exit_code(from_context);
+
+      // Adjust the index to avoid overflow after process removal
+      if (i >= num_contexts)
+        i = 0;
+    } else {
+      // Scheduler logic: move to the next context in using round-robin scheduler
+      i = (i + 1) % num_contexts;
+
+      timeout = TIMESLICE;
+    }
   }
 }
 
@@ -12654,6 +12742,95 @@ uint64_t selfie_run(uint64_t machine) {
   return exit_code;
 }
 
+uint64_t selfie_run_OS(uint64_t machine) {
+  uint64_t exit_code;
+  uint64_t num_processes;
+  uint64_t* contexts; // context represents a snapshot of a process
+  uint64_t i;
+
+  if (code_size == 0) {
+    printf("%s: nothing to run, debug, or host\n", selfie_name);
+
+    return EXITCODE_BADARGUMENTS;
+  }
+
+  reset_interpreter();
+  reset_profiler();
+  reset_microkernel();
+
+  num_processes = atoi(peek_argument(0));
+  init_memory(num_processes); // TODO: double or not physical memory? (actually memory must be shared)
+
+  contexts = smalloc(num_processes * sizeof(uint64_t*));
+  
+  i = 0;
+  while (i < num_processes) {
+    *(contexts + i) = (uint64_t) create_context(MY_CONTEXT, 0);
+    boot_loader((uint64_t*) *(contexts + i));
+
+    i = i + 1;
+  } 
+
+  run = 1;
+
+  printf("%s: %lu-bit %sOS executing %lu-bit RISC-U binary %s with %luMB physical memory", selfie_name,
+  SIZEOFUINT64INBITS,
+  (char*) *(MACHINES + machine),
+  WORDSIZEINBITS,
+  binary_name,
+  PHYSICALMEMORYSIZE / MEGABYTE);
+
+  if (GC_ON) {
+    i = 0;
+    while (i < num_processes) {
+      gc_init((uint64_t*) *(contexts + i));
+      
+      i = i + 1;
+    }
+
+    printf(", gcing every %lu mallocs, ", GC_PERIOD);
+    if (GC_REUSE) printf("reusing memory"); else printf("not reusing memory");
+  }
+
+  if (debug) {
+    if (record)
+      printf(", and replay");
+    else
+      printf(", and debugger");
+  }
+
+  printf("\n%s: >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n\n", selfie_name);
+
+  if (machine == MIPSTER)
+    exit_code = mipsterOS(contexts, num_processes);
+  else if (machine == HYPSTER)
+    exit_code = hypsterOS(contexts, num_processes);
+  else 
+    exit_code = EXITCODE_BADARGUMENTS;
+
+  printf("\n%s: <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n", selfie_name);
+
+  printf("%s: %lu-bit %sOS terminating %lu-bit RISC-U binary %s with exit code %ld\n", selfie_name,
+  SIZEOFUINT64INBITS,
+  (char*) *(MACHINES + machine),
+  WORDSIZEINBITS,
+  binary_name,
+  sign_extend(exit_code, SYSCALL_BITWIDTH));
+
+  print_profile();
+
+  run = 0;
+
+  record = 0;
+
+  debug_syscalls = 0;
+  debug          = 0;
+
+  printf("%s: ################################################################################\n", selfie_name);
+
+  return exit_code;
+}
+
 // -----------------------------------------------------------------
 // ------------------- CONSOLE ARGUMENT SCANNER --------------------
 // -----------------------------------------------------------------
@@ -12753,6 +12930,10 @@ uint64_t selfie(uint64_t extras) {
       else if (not(extras)) {
         if (string_compare(argument, "-m"))
           return selfie_run(MIPSTER);
+        else if (string_compare(argument, "-x"))
+          return selfie_run_OS(MIPSTER);
+        else if (string_compare(argument, "-z"))
+          return selfie_run_OS(HYPSTER);
         else if (string_compare(argument, "-d"))
           return selfie_run(DIPSTER);
         else if (string_compare(argument, "-r"))
