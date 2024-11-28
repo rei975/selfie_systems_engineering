@@ -99,6 +99,8 @@ void exit(int code);
 
 uint64_t read(uint64_t fd, uint64_t* buffer, uint64_t bytes_to_read);
 uint64_t write(uint64_t fd, uint64_t* buffer, uint64_t bytes_to_write);
+int fork(); // returns child_pid to the parent, or 0 to the child process
+uint64_t wait(uint64_t* exit_status); // status is a pointer to exit_code of the terminated child process, returns pid of terminated child process
 
 // selfie bootstraps char to uint64_t and ignores ellipsis!
 uint64_t open(char* filename, uint64_t flags, ...);
@@ -1282,6 +1284,11 @@ void     emit_read();
 uint64_t copy_buffer(uint64_t* context, uint64_t vbuffer, uint64_t* buffer, uint64_t size, uint64_t upload);
 void     implement_read(uint64_t* context);
 
+void emit_fork();
+void implement_fork(uint64_t* context);
+void emit_wait();
+void implement_wait(uint64_t* context);
+
 void emit_write();
 void implement_write(uint64_t* context);
 
@@ -1307,6 +1314,8 @@ uint64_t SYSCALL_READ   = 63;
 uint64_t SYSCALL_WRITE  = 64;
 uint64_t SYSCALL_OPENAT = 56;
 uint64_t SYSCALL_BRK    = 214;
+uint64_t SYSCALL_FORK   = 65;
+uint64_t SYSCALL_WAIT   = 66;
 
 /* DIRFD_AT_FDCWD corresponds to AT_FDCWD in fcntl.h and
    is passed as first argument of the openat system call
@@ -1534,7 +1543,7 @@ uint64_t PAGEFRAMESIZE = 4096; // 4KB-physical page frames: target-dependent, se
 uint64_t NUMBEROFPAGES    = 1048576; // VIRTUALMEMORYSIZE * GIGABYTE / PAGESIZE
 uint64_t NUMBEROFLEAFPTES = 512;     // PAGESIZE / sizeof(uint64_t*): host-dependent, see init_memory()
 
-uint64_t PAGETABLETREE = 1; // two-level page table is default
+uint64_t PAGETABLETREE = 0; // two-level page table is default
 
 uint64_t PHYSICALMEMORYSIZE   = 0; // total amount of physical memory available for page frames
 uint64_t PHYSICALMEMORYEXCESS = 2; // tolerate more allocation than physically available
@@ -1810,6 +1819,8 @@ uint64_t TIMEROFF = 0; // must be 0 to turn off timer interrupt
 
 uint64_t pc = 0; // program counter
 
+uint64_t pid_counter = 0; 
+
 uint64_t ir = 0; // instruction register
 uint64_t is = 0; // instruction id
 
@@ -2015,12 +2026,13 @@ void reset_profiler() {
 // | 29 | free-list head  | pointer to head of free list
 // | 30 | gcs counter     | number of gc runs in gc period
 // | 31 | gc enabled      | flag indicating whether to use gc or not
+// | 32 | process ID       | unique identifier for the process
 // +----+-----------------+
 
 // number of entries of a machine context:
 // 14 uint64_t + 6 uint64_t* + 1 char* + 7 uint64_t + 2 uint64_t* + 2 uint64_t entries
 // extended in the symbolic execution engine and the Boehm garbage collector
-uint64_t CONTEXTENTRIES = 32;
+uint64_t CONTEXTENTRIES = 33;
 
 uint64_t* allocate_context(); // declaration avoids warning in the Boehm garbage collector
 
@@ -2098,6 +2110,7 @@ uint64_t* get_used_list_head(uint64_t* context) { return (uint64_t*) *(context +
 uint64_t* get_free_list_head(uint64_t* context) { return (uint64_t*) *(context + 29); }
 uint64_t  get_gcs_in_period(uint64_t* context)  { return             *(context + 30); }
 uint64_t  get_use_gc_kernel(uint64_t* context)  { return             *(context + 31); }
+uint64_t  get_pid(uint64_t* context)            { return             *(context + 32); }
 
 void set_next_context(uint64_t* context, uint64_t* next)     { *context        = (uint64_t) next; }
 void set_prev_context(uint64_t* context, uint64_t* prev)     { *(context + 1)  = (uint64_t) prev; }
@@ -2133,6 +2146,7 @@ void set_used_list_head(uint64_t* context, uint64_t* used_list_head) { *(context
 void set_free_list_head(uint64_t* context, uint64_t* free_list_head) { *(context + 29) = (uint64_t) free_list_head; }
 void set_gcs_in_period(uint64_t* context, uint64_t gcs)              { *(context + 30) = gcs; }
 void set_use_gc_kernel(uint64_t* context, uint64_t use)              { *(context + 31) = use; }
+void set_pid(uint64_t* context, uint64_t pid)                        { *(context + 32) = pid; }
 
 // -----------------------------------------------------------------
 // ---------------------------- MEMORY -----------------------------
@@ -2339,6 +2353,7 @@ uint64_t highest_page(uint64_t page, uint64_t hi);
 void     map_page(uint64_t* context, uint64_t page, uint64_t frame);
 
 void cache_page_table(uint64_t* context, uint64_t* table, uint64_t* parent_table, uint64_t lo, uint64_t hi);
+void cache_child_page_mappings(uint64_t* context);
 
 void restore_context(uint64_t* context);
 
@@ -2351,6 +2366,8 @@ void      pfree(uint64_t* frame);
 void map_and_store(uint64_t* context, uint64_t vaddr, uint64_t data);
 
 void map_unmapped_pages(uint64_t* context);
+
+uint64_t new_pid();
 
 // ------------------------ GLOBAL CONSTANTS -----------------------
 
@@ -6774,6 +6791,8 @@ void selfie_compile() {
   emit_malloc();
 
   emit_switch();
+  emit_fork();
+  emit_wait();
 
   if (GC_ON) {
     emit_fetch_stack_pointer();
@@ -8288,6 +8307,119 @@ void implement_read(uint64_t* context) {
   if (debug_syscalls) {
     printf(" -> ");
     print_register_value(REG_A0);
+    println();
+  }
+}
+
+void emit_fork() {
+  create_symbol_table_entry(GLOBAL_TABLE, string_copy("fork"),
+    0, PROCEDURE, UINT64_T, 0, code_size);
+
+  emit_addi(REG_A7, REG_ZR, SYSCALL_FORK);
+
+  emit_ecall();
+
+  // jump back to parent, return value is in REG_A0
+  emit_jalr(REG_ZR, REG_RA, 0);
+}
+
+void implement_fork(uint64_t* context) {
+  uint64_t* child_context;
+  uint64_t r;
+  uint64_t* parent_pt;
+  uint64_t* PTE_address;
+
+  if (debug_syscalls) {
+    printf("(fork): |- ");
+    print_register_value(REG_A0);
+  }
+
+  child_context = create_context(context, 0);
+  set_pid(child_context, new_pid());
+  // //set_regs(child_context, get_regs(context));
+  // set_regs(child_context, zmalloc(NUMBEROFREGISTERS * sizeof(uint64_t)));
+  // r = 0;
+  // while (r < NUMBEROFREGISTERS) {
+  //   *(get_regs(child_context) + r) = *(get_regs(context) + r);
+  //   r = r + 1;
+  // }
+
+  //  allocate_new_child_page_table (in init context made)
+  //set_pt(child_context, zmalloc(NUMBEROFPAGES / NUMBEROFLEAFPTES * sizeof(uint64_t*)));
+   
+  parent_pt = get_pt(context);
+  r = 0;
+  while(r < NUMBEROFPAGES) {
+    PTE_address = get_PTE_address((uint64_t*) 0, parent_pt, r);
+    if (PTE_address != (uint64_t*) 0) {
+      map_page(child_context, r, get_page_frame(parent_pt, r));
+    }
+    // map_page(child_context, r, 0);
+    // map_page(child_context, r, 1);
+    // map_page(child_context, r, 8);
+  }
+
+  cache_child_page_mappings(child_context);
+
+  set_program_break(child_context, get_program_break(context));  // TODO: see if this is 
+
+
+  // set return values
+  *(get_regs(child_context) + REG_A0) = 0;
+  *(get_regs(context) + REG_A0) = get_pid(child_context);
+
+  //  // Step 4: Add child context to context list
+  // *(contexts + *num_contexts) = (uint64_t) child_context;
+  // *num_contexts = *num_contexts + 1;
+
+  set_pc(context, get_pc(context) + INSTRUCTIONSIZE);
+  set_pc(child_context, get_pc(context));
+
+  if (debug_syscalls) {
+    printf(" -> ");
+    print_register_value(REG_A0);
+    println();
+  }
+}
+
+void emit_wait() {
+  create_symbol_table_entry(GLOBAL_TABLE, string_copy("wait"),
+    0, PROCEDURE, UINT64_T, 1, code_size);
+
+  emit_load(REG_A0, REG_SP, 0); // exit status
+  emit_addi(REG_SP, REG_SP, WORDSIZE);
+
+  emit_addi(REG_A7, REG_ZR, SYSCALL_WAIT);
+
+  emit_ecall();
+
+  // jump back to caller, return value is in REG_A0
+  emit_jalr(REG_ZR, REG_RA, 0);
+}
+
+void implement_wait(uint64_t* context) {
+  uint64_t status;
+  //uint64_t pid_of_terminated_child;
+
+  status = *(get_regs(context) + REG_A0); // status is a pointer to exit_code of the terminated child process
+
+  // If the wait succeeded, return the child's exit status
+  if (status != (uint64_t)-1) {
+    *(get_regs(context) + REG_A0) = status; // Place status in return register
+  } else {
+    // Return error code in case of failure
+    *(get_regs(context) + REG_A0) = (uint64_t)-1; // Indicate failure
+  }
+
+  // Advance the program counter to the next instruction
+  set_pc(context, get_pc(context) + INSTRUCTIONSIZE);
+
+  // Debugging output (optional)
+  if (debug_syscalls) {
+    printf("(wait): ");
+    print_register_hexadecimal(REG_A0);
+    printf(" -> ");
+    print_register_hexadecimal(REG_A0);
     println();
   }
 }
@@ -9956,6 +10088,8 @@ void do_ecall() {
     read_register(REG_A0);
 
     if (a7 != SYSCALL_EXIT) {
+      //if (a7 != SYSCALL_FORK)
+      //if (a7 != SYSCALL_WAIT)
       if (a7 != SYSCALL_BRK) {
         read_register(REG_A1);
         read_register(REG_A2);
@@ -9966,7 +10100,6 @@ void do_ecall() {
 
       write_register(REG_A0);
     }
-
     // all system calls other than switch are handled by exception
     throw_exception(EXCEPTION_SYSCALL, a7);
   }
@@ -11903,6 +12036,32 @@ void cache_page_table(uint64_t* context, uint64_t* table, uint64_t* parent_table
   }
 }
 
+void cache_child_page_mappings(uint64_t* context) {
+    uint64_t* parent_table;
+    uint64_t* vctxt;
+    uint64_t* table;
+    uint64_t lo;
+    uint64_t hi;
+
+    parent_table = get_pt(get_parent(context));
+
+    vctxt = get_virtual_context(context);
+
+    table = (uint64_t*) load_virtual_memory(parent_table, page_table(vctxt));
+
+    lo = load_virtual_memory(parent_table, lowest_lo_page(vctxt));
+    hi = load_virtual_memory(parent_table, highest_lo_page(vctxt));
+
+    cache_page_table(context, table, parent_table, lo, hi);
+
+    store_virtual_memory(parent_table, lowest_lo_page(vctxt), hi);
+
+    lo = load_virtual_memory(parent_table, lowest_hi_page(vctxt));
+    hi = load_virtual_memory(parent_table, highest_hi_page(vctxt));
+
+    cache_page_table(context, table, parent_table, lo, hi);
+}
+
 void restore_context(uint64_t* context) {
   uint64_t* parent_table;
   uint64_t* vctxt;
@@ -12060,6 +12219,12 @@ void map_unmapped_pages(uint64_t* context) {
 
   // allowing more palloc for caching tree page tables
   PHYSICALMEMORYEXCESS = PHYSICALMEMORYEXCESS + PAGEFRAMESIZE / PAGESIZE;
+}
+
+uint64_t new_pid() {
+  pid_counter = pid_counter + 1;
+
+  return pid_counter;
 }
 
 // -----------------------------------------------------------------
@@ -12310,6 +12475,10 @@ uint64_t handle_system_call(uint64_t* context) {
     implement_read(context);
   else if (a7 == SYSCALL_WRITE)
     implement_write(context);
+  else if (a7 == SYSCALL_FORK)
+    implement_fork(context);
+  else if (a7 == SYSCALL_WAIT)
+    implement_wait(context);
   else if (a7 == SYSCALL_OPENAT)
     implement_openat(context);
   else if (a7 == SYSCALL_EXIT) {
