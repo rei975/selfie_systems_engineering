@@ -1291,6 +1291,11 @@ void implement_fork(uint64_t* context);
 void emit_wait();
 void implement_wait(uint64_t* context);
 
+void emit_fork();
+void implement_fork(uint64_t* context);
+void emit_wait();
+void implement_wait(uint64_t* context);
+
 void emit_write();
 void implement_write(uint64_t* context);
 
@@ -1318,6 +1323,8 @@ uint64_t SYSCALL_READ   = 63;
 uint64_t SYSCALL_WRITE  = 64;
 uint64_t SYSCALL_OPENAT = 56;
 uint64_t SYSCALL_BRK    = 214;
+uint64_t SYSCALL_FORK   = 65;
+uint64_t SYSCALL_WAIT   = 66;
 uint64_t SYSCALL_FORK   = 65;
 uint64_t SYSCALL_WAIT   = 66;
 
@@ -1547,6 +1554,7 @@ uint64_t PAGEFRAMESIZE = 4096; // 4KB-physical page frames: target-dependent, se
 uint64_t NUMBEROFPAGES    = 1048576; // VIRTUALMEMORYSIZE * GIGABYTE / PAGESIZE
 uint64_t NUMBEROFLEAFPTES = 512;     // PAGESIZE / sizeof(uint64_t*): host-dependent, see init_memory()
 
+uint64_t PAGETABLETREE = 0; // two-level page table is default
 uint64_t PAGETABLETREE = 0; // two-level page table is default
 
 uint64_t PHYSICALMEMORYSIZE   = 0; // total amount of physical memory available for page frames
@@ -2367,6 +2375,7 @@ void     map_page(uint64_t* context, uint64_t page, uint64_t frame);
 
 void cache_page_table(uint64_t* context, uint64_t* table, uint64_t* parent_table, uint64_t lo, uint64_t hi);
 void cache_child_page_mappings(uint64_t* context);
+void cache_child_page_mappings(uint64_t* context);
 
 void restore_context(uint64_t* context);
 
@@ -2379,6 +2388,8 @@ void      pfree(uint64_t* frame);
 void map_and_store(uint64_t* context, uint64_t vaddr, uint64_t data);
 
 void map_unmapped_pages(uint64_t* context);
+
+uint64_t new_pid();
 
 uint64_t new_pid();
 
@@ -6806,6 +6817,8 @@ void selfie_compile() {
   emit_switch();
   emit_fork();
   emit_wait();
+  emit_fork();
+  emit_wait();
 
   if (GC_ON) {
     emit_fetch_stack_pointer();
@@ -10133,6 +10146,8 @@ void do_ecall() {
     if (a7 != SYSCALL_EXIT) {
       //if (a7 != SYSCALL_FORK)
       //if (a7 != SYSCALL_WAIT)
+      //if (a7 != SYSCALL_FORK)
+      //if (a7 != SYSCALL_WAIT)
       if (a7 != SYSCALL_BRK) {
         read_register(REG_A1);
         read_register(REG_A2);
@@ -12199,6 +12214,32 @@ void cache_child_page_mappings(uint64_t* context) {
     cache_page_table(context, table, parent_table, lo, hi);
 }
 
+void cache_child_page_mappings(uint64_t* context) {
+    uint64_t* parent_table;
+    uint64_t* vctxt;
+    uint64_t* table;
+    uint64_t lo;
+    uint64_t hi;
+
+    parent_table = get_pt(get_parent(context));
+
+    vctxt = get_virtual_context(context);
+
+    table = (uint64_t*) load_virtual_memory(parent_table, page_table(vctxt));
+
+    lo = load_virtual_memory(parent_table, lowest_lo_page(vctxt));
+    hi = load_virtual_memory(parent_table, highest_lo_page(vctxt));
+
+    cache_page_table(context, table, parent_table, lo, hi);
+
+    store_virtual_memory(parent_table, lowest_lo_page(vctxt), hi);
+
+    lo = load_virtual_memory(parent_table, lowest_hi_page(vctxt));
+    hi = load_virtual_memory(parent_table, highest_hi_page(vctxt));
+
+    cache_page_table(context, table, parent_table, lo, hi);
+}
+
 void restore_context(uint64_t* context) {
   uint64_t* parent_table;
   uint64_t* vctxt;
@@ -12356,6 +12397,12 @@ void map_unmapped_pages(uint64_t* context) {
 
   // allowing more palloc for caching tree page tables
   PHYSICALMEMORYEXCESS = PHYSICALMEMORYEXCESS + PAGEFRAMESIZE / PAGESIZE;
+}
+
+uint64_t new_pid() {
+  pid_counter = pid_counter + 1;
+
+  return pid_counter;
 }
 
 uint64_t new_pid() {
@@ -12612,6 +12659,10 @@ uint64_t handle_system_call(uint64_t* context) {
     implement_read(context);
   else if (a7 == SYSCALL_WRITE)
     implement_write(context);
+  else if (a7 == SYSCALL_FORK)
+    implement_fork(context);
+  else if (a7 == SYSCALL_WAIT)
+    implement_wait(context);
   else if (a7 == SYSCALL_FORK)
     implement_fork(context);
   else if (a7 == SYSCALL_WAIT)
