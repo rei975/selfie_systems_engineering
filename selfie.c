@@ -1290,11 +1290,7 @@ void emit_fork();
 void implement_fork(uint64_t* context);
 void emit_wait();
 void implement_wait(uint64_t* context);
-
-void emit_fork();
-void implement_fork(uint64_t* context);
-void emit_wait();
-void implement_wait(uint64_t* context);
+uint64_t is_valid_virtual_segment(uint64_t* context, uint64_t vaddr);
 
 void emit_write();
 void implement_write(uint64_t* context);
@@ -1323,8 +1319,6 @@ uint64_t SYSCALL_READ   = 63;
 uint64_t SYSCALL_WRITE  = 64;
 uint64_t SYSCALL_OPENAT = 56;
 uint64_t SYSCALL_BRK    = 214;
-uint64_t SYSCALL_FORK   = 65;
-uint64_t SYSCALL_WAIT   = 66;
 uint64_t SYSCALL_FORK   = 65;
 uint64_t SYSCALL_WAIT   = 66;
 
@@ -1554,7 +1548,6 @@ uint64_t PAGEFRAMESIZE = 4096; // 4KB-physical page frames: target-dependent, se
 uint64_t NUMBEROFPAGES    = 1048576; // VIRTUALMEMORYSIZE * GIGABYTE / PAGESIZE
 uint64_t NUMBEROFLEAFPTES = 512;     // PAGESIZE / sizeof(uint64_t*): host-dependent, see init_memory()
 
-uint64_t PAGETABLETREE = 0; // two-level page table is default
 uint64_t PAGETABLETREE = 0; // two-level page table is default
 
 uint64_t PHYSICALMEMORYSIZE   = 0; // total amount of physical memory available for page frames
@@ -1831,10 +1824,8 @@ uint64_t TIMEROFF = 0; // must be 0 to turn off timer interrupt
 
 uint64_t pc = 0; // program counter
 
-uint64_t pid_counter = 0;
-uint64_t READY = 0;
-uint64_t BLOCKED = 1;
-uint64_t ZOMBIE = 2;
+uint64_t READY = 1;
+uint64_t BLOCKED = 2;
 
 uint64_t ir = 0; // instruction register
 uint64_t is = 0; // instruction id
@@ -2042,13 +2033,17 @@ void reset_profiler() {
 // | 30 | gcs counter     | number of gc runs in gc period
 // | 31 | gc enabled      | flag indicating whether to use gc or not
 // | 32 | process ID      | unique identifier for the process
-// | 33 | process status  | READY, BLOCKED, ZOMBIE
+// | 33 | process status  | READY, BLOCKED
+// | 34 | parent process  | in case of fork, it is the process that we copy
+// | 35 | child list      | child processes
 // +----+-----------------+
 
 // number of entries of a machine context:
 // 14 uint64_t + 6 uint64_t* + 1 char* + 7 uint64_t + 2 uint64_t* + 2 uint64_t entries
 // extended in the symbolic execution engine and the Boehm garbage collector
-uint64_t CONTEXTENTRIES = 34;
+uint64_t CONTEXTENTRIES = 36;
+
+uint64_t pid_counter = 0;
 
 uint64_t* allocate_context(); // declaration avoids warning in the Boehm garbage collector
 
@@ -2126,8 +2121,11 @@ uint64_t* get_used_list_head(uint64_t* context) { return (uint64_t*) *(context +
 uint64_t* get_free_list_head(uint64_t* context) { return (uint64_t*) *(context + 29); }
 uint64_t  get_gcs_in_period(uint64_t* context)  { return             *(context + 30); }
 uint64_t  get_use_gc_kernel(uint64_t* context)  { return             *(context + 31); }
+
 uint64_t  get_pid(uint64_t* context)            { return             *(context + 32); }
 uint64_t  get_status(uint64_t* context)         { return             *(context + 33); }
+uint64_t* get_parent_process(uint64_t* context)			{ return (uint64_t*) *(context + 34); }
+uint64_t* get_child_list(uint64_t* context)		{ return (uint64_t*) *(context + 35); }
 
 void set_next_context(uint64_t* context, uint64_t* next)     { *context        = (uint64_t) next; }
 void set_prev_context(uint64_t* context, uint64_t* prev)     { *(context + 1)  = (uint64_t) prev; }
@@ -2163,8 +2161,34 @@ void set_used_list_head(uint64_t* context, uint64_t* used_list_head) { *(context
 void set_free_list_head(uint64_t* context, uint64_t* free_list_head) { *(context + 29) = (uint64_t) free_list_head; }
 void set_gcs_in_period(uint64_t* context, uint64_t gcs)              { *(context + 30) = gcs; }
 void set_use_gc_kernel(uint64_t* context, uint64_t use)              { *(context + 31) = use; }
+
 void set_pid(uint64_t* context, uint64_t pid)                        { *(context + 32) = pid; }
 void set_status(uint64_t* context, uint64_t status)                  { *(context + 33) = status; }
+void set_parent_process(uint64_t* context, uint64_t* parent_context) { *(context + 34) = (uint64_t) parent_context; }
+void set_child_list(uint64_t* context, uint64_t* head_entry)	{ *(context + 35) = (uint64_t) head_entry; }
+
+// -----------------------------------------------------------------
+// -------------------- LIST OF CHILD PROCESSES --------------------
+// -----------------------------------------------------------------
+
+uint64_t* allocate_child_entry();
+
+uint64_t* allocate_child_entry() {
+  // assert: sizeof(uint64_t) == sizeof(uint64_t*)
+  return smalloc(5 * sizeof(uint64_t));  
+}
+
+uint64_t* get_child_as_context(uint64_t* entry) 				{ return (uint64_t*) *entry; }
+uint64_t* get_next_child(uint64_t* entry) 						{ return (uint64_t*) *(entry + 1); }
+uint64_t* get_prev_child(uint64_t* entry) 						{ return (uint64_t*) *(entry + 2); }
+uint64_t  get_child_finished(uint64_t* entry)					{ return *(entry + 3); }
+uint64_t  get_child_exit_code(uint64_t* entry)					{ return *(entry + 4); }
+
+void set_child_as_context(uint64_t* entry, uint64_t* context)	{ *entry = (uint64_t) context; }
+void set_next_child(uint64_t* entry, uint64_t* next)			{ *(entry + 1) = (uint64_t) next; }
+void set_prev_child(uint64_t* entry, uint64_t* prev)			{ *(entry + 2) = (uint64_t) prev; }
+void set_child_finished(uint64_t* entry, uint64_t finished)		{ *(entry + 3) = finished; }
+void set_child_exit_code(uint64_t* entry, uint64_t exit_code)	{ *(entry + 4) = exit_code; }
 
 // -----------------------------------------------------------------
 // ---------------------------- MEMORY -----------------------------
@@ -2357,14 +2381,13 @@ void reset_gc_counters() {
 uint64_t* new_context();
 void      free_context(uint64_t* context);
 uint64_t* delete_context(uint64_t* context, uint64_t* from);
-uint64_t* delete_children(uint64_t* context, uint64_t* from);
 uint64_t* copy_context(uint64_t* context);
-void copy_page_frame(uint64_t* original_context, uint64_t* copied_context, uint64_t page);
 
 void init_context(uint64_t* context, uint64_t* parent, uint64_t* vctxt);
 
 uint64_t* create_context(uint64_t* parent, uint64_t* vctxt);
 uint64_t* find_context(uint64_t* parent, uint64_t* vctxt);
+uint64_t* unblock_parent_context(uint64_t* child);
 uint64_t* cache_context(uint64_t* vctxt);
 
 void save_context(uint64_t* context);
@@ -2374,7 +2397,6 @@ uint64_t highest_page(uint64_t page, uint64_t hi);
 void     map_page(uint64_t* context, uint64_t page, uint64_t frame);
 
 void cache_page_table(uint64_t* context, uint64_t* table, uint64_t* parent_table, uint64_t lo, uint64_t hi);
-void cache_child_page_mappings(uint64_t* context);
 void cache_child_page_mappings(uint64_t* context);
 
 void restore_context(uint64_t* context);
@@ -2388,8 +2410,6 @@ void      pfree(uint64_t* frame);
 void map_and_store(uint64_t* context, uint64_t vaddr, uint64_t data);
 
 void map_unmapped_pages(uint64_t* context);
-
-uint64_t new_pid();
 
 uint64_t new_pid();
 
@@ -2452,8 +2472,7 @@ uint64_t minmob(uint64_t* to_context);
 uint64_t minster(uint64_t* to_context);
 uint64_t mobster(uint64_t* to_context);
 
-uint64_t selfie_run(uint64_t machine);
-uint64_t selfie_run_OS(uint64_t machine);
+uint64_t selfie_run(uint64_t machine, uint64_t number_of_processes);
 
 // ------------------------ GLOBAL CONSTANTS -----------------------
 
@@ -6817,8 +6836,6 @@ void selfie_compile() {
   emit_switch();
   emit_fork();
   emit_wait();
-  emit_fork();
-  emit_wait();
 
   if (GC_ON) {
     emit_fetch_stack_pointer();
@@ -8190,6 +8207,10 @@ void implement_exit(uint64_t* context) {
   signed_int_exit_code = *(get_regs(context) + REG_A0);
 
   set_exit_code(context, sign_shrink(signed_int_exit_code, SYSCALL_BITWIDTH));
+
+  unblock_parent_context(context);  
+
+  used_contexts = delete_context(context, used_contexts);
 }
 
 void emit_read() {
@@ -8351,9 +8372,6 @@ void emit_fork() {
 
 void implement_fork(uint64_t* context) {
   uint64_t* child_context;
-  //uint64_t* parent_pt;
-  //uint64_t* PTE_address;
-  uint64_t count;
 
   if (debug_syscalls) {
     printf("(fork): |- ");
@@ -8363,42 +8381,12 @@ void implement_fork(uint64_t* context) {
   if (debug_fork)
     printf("%s: trying to fork the parent context\n", selfie_name);
 
-  child_context = copy_context(context);
-  set_pid(child_context, new_pid());
-// void set_virtual_context(uint64_t* context, uint64_t* vctxt)   still to see
-
-  // parent_pt = get_pt(context);
-  // r = 0;
-  // while(r < NUMBEROFPAGES) {
-  //   PTE_address = get_PTE_address((uint64_t*) 0, parent_pt, r);
-  //   if (PTE_address != (uint64_t*) 0) {
-  //     set_page_frame(get_pt(child_context), r, get_page_frame(parent_pt, r));
-  //     //map_page(child_context, r, get_page_frame(parent_pt, r));
-  //   }
-  //   r = r + 1;
-  // }
-
-  count = get_lowest_lo_page(child_context);
-
-  while(count < get_highest_lo_page(child_context)) {
-    copy_page_frame(context, child_context, count);
-    count = count + 1;
-  }
-
-  count = get_lowest_hi_page(child_context);
-
-  while(count < get_highest_hi_page(child_context)) {
-    copy_page_frame(context, child_context, count);
-    count = count + 1;
-  }
-
-  //cache_child_page_mappings(child_context);
-
-  *(get_regs(child_context) + REG_A0) = 0;
-  *(get_regs(context) + REG_A0) = get_pid(child_context);
-
   set_pc(context, get_pc(context) + INSTRUCTIONSIZE);
-  set_pc(child_context, get_pc(context));
+	
+	child_context = copy_context(context);
+	
+	*(get_regs(context) + REG_A0) = get_pid(child_context);
+	*(get_regs(child_context) + REG_A0) = 0;
 
   if (debug_fork)
     printf("%s: fork was done \n", selfie_name);
@@ -8426,10 +8414,9 @@ void emit_wait() {
 }
 
 void implement_wait(uint64_t* context) {
-  uint64_t status;
-  uint64_t* child;
-  uint64_t no_child;
-  //uint64_t pid_of_terminated_child;
+	uint64_t* child_entry;
+	uint64_t search;
+	uint64_t found;
 
   if (debug_syscalls) {
     printf("(wait): ");
@@ -8438,46 +8425,60 @@ void implement_wait(uint64_t* context) {
     print_register_value(REG_A0);
   }
 
-  //no_child = 1;
-  status = *(get_regs(context) + REG_A0); // status is a pointer to exit_code of the terminated child process
-
-  if (debug_wait)
-    printf("%s: trying to wait for the child process with exit status %lu \n", selfie_name,
-      status);
-
-  child = used_contexts;
-  while (child != (uint64_t*) 0) {
-    if (get_parent(child) == context) { // child of context found
-      no_child = 0;
-      // how to know if child has exited?
-      if (get_status(child) == ZOMBIE) { 
-        *(get_regs(context) + REG_A0) = get_pid(child);
-        used_contexts = delete_children(child, used_contexts);
-        used_contexts = delete_context(child, used_contexts);
-        return;
-      }
-    }
-
-    child = get_next_context(child);
-  }
-
-  if (no_child == 1) {
-    *(get_regs(context + REG_A0)) = (uint64_t)-1;
-  } else {
-    set_status(context, BLOCKED);
-  }
-
   set_pc(context, get_pc(context) + INSTRUCTIONSIZE);
+	child_entry = get_child_list(context);
 
-  if (debug_wait)
-    printf("%s: actually waited for the child process with exit status %lu \n", selfie_name,
-      status);
+	found = 0;
+	
+	if(child_entry != (uint64_t*) 0) {
+		search = 1;
+		while(search == 1) {
+			
+			if(child_entry == (uint64_t*) 0) {
+				search = 0;
+			} else if(get_child_finished(child_entry)) { 
+				if (is_valid_virtual_segment(context, (uint64_t) *(get_regs(context) + REG_A0))) {
+					if((uint64_t*) *(get_regs(context) + REG_A0) != (uint64_t*) 0)
+						map_and_store(context, (uint64_t) *(get_regs(context) + REG_A0), get_child_exit_code(child_entry) * 72057594037927936 / 281474976710656);
+					*(get_regs(context) + REG_A0) = get_pid(get_child_as_context(child_entry));
+					if(get_prev_child(child_entry) != (uint64_t*) 0) 
+						set_next_child(get_prev_child(child_entry), get_next_child(child_entry));
+					else
+						set_child_list(context, get_next_child(child_entry));
+				
+					if(get_next_child(child_entry) != (uint64_t*) 0) 
+						set_prev_child(get_next_child(child_entry), get_prev_child(child_entry));
+				} else
+					*(get_regs(context) + REG_A0) = -1;
+				search = 0;
+				found = 1;
+			} else {
+				child_entry = get_next_child(child_entry);
+			}
+		}
+	}
+
+	if(not(found))
+		set_status(context, BLOCKED); 
 
   if (debug_syscalls) {
     printf(" -> ");
     print_register_value(REG_A0);
     println();
   }
+}
+
+uint64_t is_valid_virtual_segment(uint64_t* context, uint64_t vaddr) {
+	if (is_data_address(context, vaddr))
+		return 1;
+	else if (is_heap_address(context, vaddr))
+		return 1;
+	else if (is_stack_address(context, vaddr))
+		return 1;
+	else if(vaddr == 0)
+		return 1;
+	else 
+		return 0;	
 }
 
 void emit_write() {
@@ -10143,11 +10144,9 @@ void do_ecall() {
   else {
     read_register(REG_A0);
 
+    if (a7 != SYSCALL_FORK)
     if (a7 != SYSCALL_EXIT) {
-      //if (a7 != SYSCALL_FORK)
-      //if (a7 != SYSCALL_WAIT)
-      //if (a7 != SYSCALL_FORK)
-      //if (a7 != SYSCALL_WAIT)
+      if (a7 != SYSCALL_WAIT)
       if (a7 != SYSCALL_BRK) {
         read_register(REG_A1);
         read_register(REG_A2);
@@ -11866,37 +11865,22 @@ uint64_t* delete_context(uint64_t* context, uint64_t* from) {
   return from;
 }
 
-uint64_t* delete_children(uint64_t* context, uint64_t* from) {
-  uint64_t* child;
-
-  child = from;
-
-  while (child != (uint64_t*) 0) {
-
-    if (get_parent(child) == context) {
-      from = delete_children(child, from);
-      from = delete_context(child, from);
-    }
-    
-    child = get_next_context(child);
-  }
-
-  return from;
-}
-
 uint64_t* copy_context(uint64_t* context) {
   uint64_t* context_copy;
-  uint64_t r;
+  uint64_t i;
+  uint64_t* parent_pt;
+  uint64_t* child_entry;
+	uint64_t* next_child_entry;
 
   context_copy = new_context(); // allocates a new one or takes the first from free_contexts and put it as the first in used_contexts (already set_next_context and set_prev_context set)
+  set_pid(context_copy, new_pid());
 
   set_regs(context_copy, zmalloc(NUMBEROFREGISTERS * sizeof(uint64_t)));
+  i = 0;
+  while (i < NUMBEROFREGISTERS) {
+    *(get_regs(context_copy) + i) = *(get_regs(context) + i); // see save_context if this does not function
 
-  r = 0;
-  while (r < NUMBEROFREGISTERS) {
-    *(get_regs(context_copy) + r) = *(get_regs(context) + r); // see save_context if this does not function
-
-    r = r + 1;
+    i = i + 1;
   }
 
   if (not(PAGETABLETREE))
@@ -11904,59 +11888,79 @@ uint64_t* copy_context(uint64_t* context) {
   else
     set_pt(context_copy, zmalloc(NUMBEROFPAGES / NUMBEROFLEAFPTES * sizeof(uint64_t*)));
 
-  set_lowest_lo_page(context_copy, get_lowest_lo_page(context));
-  set_highest_lo_page(context_copy, get_highest_lo_page(context));
-  set_lowest_hi_page(context_copy, get_lowest_hi_page(context));
-  set_highest_hi_page(context_copy, get_highest_hi_page(context));
-
-  // set_lowest_lo_page(context_copy, page_of_virtual_address(get_code_seg_start(context))); // see map_page
-  // set_highest_lo_page(context_copy, page_of_virtual_address(get_program_break(context) - WORDSIZE) + 1);
-  // set_lowest_hi_page(context_copy, page_of_virtual_address(*(get_regs(context) + REG_SP)));
-  // set_highest_hi_page(context_copy, NUMBEROFPAGES);
-
-  set_code_seg_start(context_copy, get_code_seg_start(context));
+	set_lowest_lo_page(context_copy, 0);
+  set_highest_lo_page(context_copy, get_lowest_lo_page(context_copy));
+  set_lowest_hi_page(context_copy, page_of_virtual_address(HIGHESTVIRTUALADDRESS));
+  set_highest_hi_page(context_copy, get_lowest_hi_page(context_copy));
+	
+	set_code_seg_start(context_copy, get_code_seg_start(context));
   set_code_seg_size(context_copy, get_code_seg_size(context));
   set_data_seg_start(context_copy, get_data_seg_start(context));
   set_data_seg_size(context_copy, get_data_seg_size(context));
   set_heap_seg_start(context_copy, get_heap_seg_start(context));
 
   set_name(context_copy, get_name(context));
-  set_exception(context_copy, get_exception(context));
-  set_fault(context_copy, get_fault(context));
-  set_exit_code(context_copy, get_exit_code(context));
+  set_exception(context_copy, get_exception(context)); // set_exception(context, EXCEPTION_NOEXCEPTION);
+  set_fault(context_copy, get_fault(context)); //set_fault(context, 0);
+  set_exit_code(context_copy, get_exit_code(context)); //set_exit_code(context, EXITCODE_NOERROR);
 
-  set_parent(context_copy, context);
+  set_parent(context_copy, get_parent(context));
+  set_parent_process(context_copy, context);
   set_virtual_context(context_copy, get_virtual_context(context));
 
-  set_ic_all(context_copy, get_ic_all(context));
-  set_lc_malloc(context_copy, get_lc_malloc(context));
-  set_ec_syscall(context_copy, get_ec_syscall(context));
-  set_ec_page_fault(context_copy, get_ec_page_fault(context));
-  set_ec_timer(context_copy, get_ec_timer(context));
-  set_mc_stack_peak(context_copy, get_mc_stack_peak(context));
-  set_mc_mapped_heap(context_copy, get_mc_mapped_heap(context));
+  // set_ic_all(context_copy, get_ic_all(context));
+  // set_lc_malloc(context_copy, get_lc_malloc(context));
+  // set_ec_syscall(context_copy, get_ec_syscall(context));
+  // set_ec_page_fault(context_copy, get_ec_page_fault(context));
+  // set_ec_timer(context_copy, get_ec_timer(context));
+  // set_mc_stack_peak(context_copy, get_mc_stack_peak(context));
+  // set_mc_mapped_heap(context_copy, get_mc_mapped_heap(context));
 
-  set_used_list_head(context_copy, get_used_list_head(context)); // SEE: its a pointer
-  set_free_list_head(context_copy, get_free_list_head(context)); // SEE: its a pointer
-  set_gcs_in_period(context_copy, get_gcs_in_period(context));
-  set_use_gc_kernel(context_copy, get_use_gc_kernel(context));
+  // set_used_list_head(context_copy, get_used_list_head(context)); // SEE: its a pointer
+  // set_free_list_head(context_copy, get_free_list_head(context)); // SEE: its a pointer
+  // set_gcs_in_period(context_copy, get_gcs_in_period(context));
+  // set_use_gc_kernel(context_copy, get_use_gc_kernel(context));
 
   set_program_break(context_copy, get_program_break(context));
+  set_pc(context_copy, get_pc(context));
+
+  // deep copy of page table
+  set_pt(context_copy, zmalloc(NUMBEROFPAGES * sizeof(uint64_t*)));
+  parent_pt = get_pt(context);
+
+  i = get_code_seg_start(context);
+  while (i <= get_program_break(context)) {
+		if(is_virtual_address_mapped(parent_pt, i)) {
+			map_and_store(context_copy, i, load_virtual_memory(parent_pt, i));
+		}
+		i = i + WORDSIZE;
+	}
+
+  i = *(get_regs(context) + REG_SP);
+	while (i <= HIGHESTVIRTUALADDRESS) {
+		if(is_virtual_address_mapped(parent_pt, i)) {
+			map_and_store(context_copy, i, load_virtual_memory(parent_pt, i));
+		}
+		i = i + WORDSIZE;
+	}
+
+  child_entry = allocate_child_entry();
+	set_child_as_context(child_entry, context_copy);
+	set_child_exit_code(child_entry, 0);
+	set_child_finished(child_entry, 0);
+	
+	//add child to parent process children list
+	if (get_child_list(context) != (uint64_t*) 0) {
+		next_child_entry = get_child_list(context);
+		while(get_next_child(next_child_entry) != (uint64_t*) 0) {
+			next_child_entry = get_next_child(next_child_entry);
+		}
+		set_next_child(next_child_entry, child_entry);
+		set_prev_child(child_entry, next_child_entry);
+	} else
+		set_child_list(context, child_entry);
 
   return context_copy;
-}
-
-void copy_page_frame(uint64_t* original_context, uint64_t* copied_context, uint64_t page) {
-  uint64_t count;
-
-  count = 0;
-
-  while(count < PAGESIZE) {
-    if (is_virtual_address_mapped(get_pt(original_context), page * PAGESIZE + count))
-      map_and_store(copied_context, page * PAGESIZE + count, load_virtual_memory(get_pt(original_context), page * PAGESIZE + count));
-    
-    count = count + WORDSIZE;
-  }
 }
 
 void init_context(uint64_t* context, uint64_t* parent, uint64_t* vctxt) {
@@ -12011,6 +12015,7 @@ void init_context(uint64_t* context, uint64_t* parent, uint64_t* vctxt) {
 
   set_parent(context, parent);
   set_virtual_context(context, vctxt);
+  set_pid(context, new_pid());
 
   // profile
   set_ic_all(context, 0);
@@ -12056,6 +12061,36 @@ uint64_t* find_context(uint64_t* parent, uint64_t* vctxt) {
   }
 
   return (uint64_t*) 0;
+}
+
+uint64_t* unblock_parent_context(uint64_t* child) {
+	uint64_t* context;
+	uint64_t* child_entry;
+	
+	//printf("##checking if unblocking necessary (exit code %ld) \n", get_exit_code(child));
+	if (get_parent_process(child) != (uint64_t*) 0) {
+		if(get_status(get_parent_process(child)) == BLOCKED) {
+			context = get_parent_process(child);
+			set_status(context, READY);
+			map_and_store(get_pt(context), (uint64_t) *(get_regs(context) + REG_A0), get_exit_code(child));
+			//printf("##unblocking parent %ld of %ld \n", get_pid(context), get_pid(child));
+			*(get_regs(context) + REG_A0) = get_pid(child);
+			return context;
+		} else {
+			context = get_parent_process(child);
+			child_entry = get_child_list(context);
+			while(get_child_as_context(child_entry) != (uint64_t*) 0) {
+				if (get_child_as_context(child_entry) == child) {
+					set_child_exit_code(child_entry, get_exit_code(child));
+					set_child_finished(child_entry, 1);
+					//printf("##parent %ld of %ld, not waiting, setting child entry as finished \n", get_pid(context), get_pid(child));
+					return context;
+				}
+				child_entry = get_next_child(child_entry);
+			}
+		}
+	}
+	return (uint64_t*) 0;
 }
 
 uint64_t* cache_context(uint64_t* vctxt) {
@@ -12186,32 +12221,6 @@ void cache_page_table(uint64_t* context, uint64_t* table, uint64_t* parent_table
 
     lo = lo + 1;
   }
-}
-
-void cache_child_page_mappings(uint64_t* context) {
-    uint64_t* parent_table;
-    uint64_t* vctxt;
-    uint64_t* table;
-    uint64_t lo;
-    uint64_t hi;
-
-    parent_table = get_pt(get_parent(context));
-
-    vctxt = get_virtual_context(context);
-
-    table = (uint64_t*) load_virtual_memory(parent_table, page_table(vctxt));
-
-    lo = load_virtual_memory(parent_table, lowest_lo_page(vctxt));
-    hi = load_virtual_memory(parent_table, highest_lo_page(vctxt));
-
-    cache_page_table(context, table, parent_table, lo, hi);
-
-    store_virtual_memory(parent_table, lowest_lo_page(vctxt), hi);
-
-    lo = load_virtual_memory(parent_table, lowest_hi_page(vctxt));
-    hi = load_virtual_memory(parent_table, highest_hi_page(vctxt));
-
-    cache_page_table(context, table, parent_table, lo, hi);
 }
 
 void cache_child_page_mappings(uint64_t* context) {
@@ -12397,12 +12406,6 @@ void map_unmapped_pages(uint64_t* context) {
 
   // allowing more palloc for caching tree page tables
   PHYSICALMEMORYEXCESS = PHYSICALMEMORYEXCESS + PAGEFRAMESIZE / PAGESIZE;
-}
-
-uint64_t new_pid() {
-  pid_counter = pid_counter + 1;
-
-  return pid_counter;
 }
 
 uint64_t new_pid() {
@@ -12663,10 +12666,6 @@ uint64_t handle_system_call(uint64_t* context) {
     implement_fork(context);
   else if (a7 == SYSCALL_WAIT)
     implement_wait(context);
-  else if (a7 == SYSCALL_FORK)
-    implement_fork(context);
-  else if (a7 == SYSCALL_WAIT)
-    implement_wait(context);
   else if (a7 == SYSCALL_OPENAT)
     implement_openat(context);
   else if (a7 == SYSCALL_EXIT) {
@@ -12675,25 +12674,11 @@ uint64_t handle_system_call(uint64_t* context) {
     // TODO: exit only if all contexts have exited
     //return EXIT;
 
-    if (get_parent(context) == (uint64_t*) 0) {
-      used_contexts = delete_children(context, used_contexts);
-      used_contexts = delete_context(context, used_contexts);
-    } else if (get_status(get_parent(context)) == BLOCKED) {
-      set_status(get_parent(context), READY);
-      *(get_regs(get_parent(context)) + REG_A0) = get_pid(context);
-      used_contexts = delete_children(context, used_contexts);
-      used_contexts = delete_context(context, used_contexts);
-    } else {
-      set_status(context, ZOMBIE);
-      used_contexts = delete_children(context, used_contexts);
-    }
-
     if (used_contexts == (uint64_t*) 0) {
       return EXIT;
     } else {
       return DONOTEXIT;
     }
-
   } else {
     printf("%s: unknown system call %lu\n", selfie_name, a7);
 
@@ -12796,27 +12781,31 @@ uint64_t mipster(uint64_t* to_context) {
 
       timeout = TIMEROFF;
     } else if (handle_exception(from_context) == EXIT) {
-    //  to_context = get_next_context(from_context);
-
-    //  used_contexts = delete_context(from_context, used_contexts);
-
-    //  if (used_contexts == (uint64_t*) 0)
-        return get_exit_code(from_context);
+      return get_exit_code(from_context);
     }
     else {
       // TODO: scheduler should go here
-      to_context = from_context;
-
-     if (get_next_context(to_context) != (uint64_t*) 0)
-       to_context = get_next_context(to_context);
-     else
-       to_context = used_contexts;
-
+      if(free_contexts == from_context)
+        to_context = used_contexts;
+      else {
+        to_context = get_next_context(from_context);
+        if (to_context == (uint64_t*) 0)
+          to_context = used_contexts;
+      }
+      
+      if (get_status(to_context) == BLOCKED) {
+        while(get_status(to_context) == BLOCKED) {
+          to_context = get_next_context(to_context);
+          if (to_context == (uint64_t*) 0)
+            to_context = used_contexts;
+        }
+      }
       timeout = TIMESLICE;
     }
   }
 }
 
+// does not play a role
 uint64_t mipsterOS(uint64_t* contexts, uint64_t num_contexts) {
   uint64_t timeout;
   uint64_t i;
@@ -12869,24 +12858,25 @@ uint64_t hypster(uint64_t* to_context) {
     from_context = hypster_switch(to_context, TIMESLICE);
 
     if (handle_exception(from_context) == EXIT) {
-      //to_context = get_next_context(from_context);
-
-      //used_contexts = delete_context(from_context, used_contexts);
-
-      //if (used_contexts == (uint64_t*) 0)
-        return get_exit_code(from_context);
+      return get_exit_code(from_context);
     } else{
       // TODO: scheduler should go here
-      to_context = from_context;
-
-     if (get_next_context(to_context) != (uint64_t*) 0)
-       to_context = get_next_context(to_context);
-     else
-       to_context = used_contexts;
+      to_context = get_next_context(from_context);
+      if (to_context == (uint64_t*) 0)
+        to_context = used_contexts;
+	
+      if (get_status(to_context) == BLOCKED) {
+        while(get_status(to_context) == BLOCKED) {
+          to_context = get_next_context(to_context);
+          if (to_context == (uint64_t*) 0)
+            to_context = used_contexts;
+        }
+      }
     }
   }
 }
 
+// does not play a role
 uint64_t hypsterOS(uint64_t* contexts, uint64_t num_contexts) {
   uint64_t timeout;
   uint64_t i;
@@ -13032,7 +13022,7 @@ uint64_t mobster(uint64_t* to_context) {
   return minmob(to_context);
 }
 
-uint64_t selfie_run(uint64_t machine) {
+uint64_t selfie_run(uint64_t machine, uint64_t number_of_processes) {
   uint64_t exit_code;
 
   if (code_size == 0) {
@@ -13068,14 +13058,23 @@ uint64_t selfie_run(uint64_t machine) {
   reset_interpreter();
   reset_profiler();
   reset_microkernel();
-
-  init_memory(atoi(peek_argument(0)));
+  
+  if (number_of_processes == 1)
+	init_memory(atoi(peek_argument(0)));
+  else
+	init_memory(64);
 
   current_context = create_context(MY_CONTEXT, 0);
 
   // assert: number_of_remaining_arguments() > 0
 
   boot_loader(current_context);
+  
+  while(number_of_processes > 1) {
+	  current_context = create_context(MY_CONTEXT, 0);
+	  boot_loader(current_context);
+	  number_of_processes = number_of_processes - 1;
+  }
 
   // current_context is ready to run
 
@@ -13314,37 +13313,35 @@ uint64_t selfie(uint64_t extras) {
       else if (number_of_remaining_arguments() == 0)
         // remaining options have at least one argument
         return EXITCODE_BADARGUMENTS;
+	    else if (string_compare(argument, "-a"))
+		    selfie_assemble();
       else if (string_compare(argument, "-o"))
         selfie_output(get_argument());
       else if (string_compare(argument, "-s"))
         selfie_disassemble(0);
       else if (string_compare(argument, "-S"))
         selfie_disassemble(1);
-      else if (string_compare(argument, "-a")) {
-        assembly_parser = 1;
-
-        selfie_assemble();
-      } else if (string_compare(argument, "-l"))
+      else if (string_compare(argument, "-l"))
         selfie_load(get_argument());
       else if (not(extras)) {
         if (string_compare(argument, "-m"))
-          return selfie_run(MIPSTER);
-        else if (string_compare(argument, "-x"))
-          return selfie_run_OS(MIPSTER);
-        else if (string_compare(argument, "-z"))
-          return selfie_run_OS(HYPSTER);
+          return selfie_run(MIPSTER, 1);
         else if (string_compare(argument, "-d"))
-          return selfie_run(DIPSTER);
+          return selfie_run(DIPSTER, 1);
         else if (string_compare(argument, "-r"))
-          return selfie_run(RIPSTER);
+          return selfie_run(RIPSTER, 1);
         else if (string_compare(argument, "-y"))
-          return selfie_run(HYPSTER);
+          return selfie_run(HYPSTER, 1);
         else if (string_compare(argument, "-min"))
-          return selfie_run(MINSTER);
+          return selfie_run(MINSTER, 1);
         else if (string_compare(argument, "-mob"))
-          return selfie_run(MOBSTER);
+          return selfie_run(MOBSTER, 1);
         else if (string_compare(argument, "-L1"))
-          return selfie_run(CAPSTER);
+          return selfie_run(CAPSTER, 1);
+        else if (string_compare(argument, "-x"))
+          return selfie_run(MIPSTER, atoi(get_argument()));
+        else if (string_compare(argument, "-z"))
+          return selfie_run(HYPSTER, atoi(get_argument()));
         else
           return EXITCODE_BADARGUMENTS;
       } else
