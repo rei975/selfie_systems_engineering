@@ -104,6 +104,9 @@ int fork(); // returns child_pid to the parent, or 0 to the child process
 // child's exit code (argument of the call to exit() in the child) should be stored into the location the wstatus points to
 uint64_t wait(uint64_t* wstatus); // returns pid of terminated child process
 
+//void lock();
+//void unlock();
+
 // selfie bootstraps char to uint64_t and ignores ellipsis!
 uint64_t open(char* filename, uint64_t flags, ...);
 
@@ -1292,6 +1295,11 @@ void emit_wait();
 void implement_wait(uint64_t* context);
 uint64_t is_valid_virtual_segment(uint64_t* context, uint64_t vaddr);
 
+// void emit_lock();
+// void implement_lock(uint64_t* context);
+// void emit_unlock();
+// void implement_unlock(uint64_t* context);
+
 void emit_write();
 void implement_write(uint64_t* context);
 
@@ -1321,6 +1329,8 @@ uint64_t SYSCALL_OPENAT = 56;
 uint64_t SYSCALL_BRK    = 214;
 uint64_t SYSCALL_FORK   = 65;
 uint64_t SYSCALL_WAIT   = 66;
+uint64_t SYSCALL_LOCK   = 67;
+uint64_t SYSCALL_UNLOCK = 68;
 
 /* DIRFD_AT_FDCWD corresponds to AT_FDCWD in fcntl.h and
    is passed as first argument of the openat system call
@@ -1826,6 +1836,7 @@ uint64_t pc = 0; // program counter
 
 uint64_t READY = 1;
 uint64_t BLOCKED = 2;
+uint64_t* LOCK = (uint64_t*) 0;
 
 uint64_t ir = 0; // instruction register
 uint64_t is = 0; // instruction id
@@ -2424,6 +2435,7 @@ uint64_t* current_context = (uint64_t*) 0; // context currently running
 
 uint64_t* used_contexts = (uint64_t*) 0; // doubly-linked list of used contexts
 uint64_t* free_contexts = (uint64_t*) 0; // singly-linked list of free contexts
+uint64_t* waiting_contexts = (uint64_t*) 0; // contexts waiting for a lock
 
 uint64_t allocated_page_frame_memory = 0;
 uint64_t free_page_frame_memory      = 0;
@@ -6836,6 +6848,8 @@ void selfie_compile() {
   emit_switch();
   emit_fork();
   emit_wait();
+  // emit_lock();
+  // emit_unlock();
 
   if (GC_ON) {
     emit_fetch_stack_pointer();
@@ -8439,8 +8453,9 @@ void implement_wait(uint64_t* context) {
 			} else if(get_child_finished(child_entry)) { 
 				if (is_valid_virtual_segment(context, (uint64_t) *(get_regs(context) + REG_A0))) {
 					if((uint64_t*) *(get_regs(context) + REG_A0) != (uint64_t*) 0)
-						map_and_store(context, (uint64_t) *(get_regs(context) + REG_A0), get_child_exit_code(child_entry) * 72057594037927936 / 281474976710656);
-					*(get_regs(context) + REG_A0) = get_pid(get_child_as_context(child_entry));
+						map_and_store(context, (uint64_t) *(get_regs(context) + REG_A0), get_child_exit_code(child_entry) * 72057594037927936 / 281474976710656); // store child_exit_code to the loaction wstatus at wait(wstatus) points to
+					*(get_regs(context) + REG_A0) = get_pid(get_child_as_context(child_entry)); // wait() returns pid of terminared child to the parent
+          // remove the terminated child from list of children
 					if(get_prev_child(child_entry) != (uint64_t*) 0) 
 						set_next_child(get_prev_child(child_entry), get_next_child(child_entry));
 					else
@@ -8480,6 +8495,76 @@ uint64_t is_valid_virtual_segment(uint64_t* context, uint64_t vaddr) {
 	else 
 		return 0;	
 }
+
+// void emit_lock() {
+//   create_symbol_table_entry(GLOBAL_TABLE, string_copy("lock"),
+//     0, PROCEDURE, VOID_T, 0, code_size);
+
+//   emit_addi(REG_A7, REG_ZR, SYSCALL_LOCK);
+
+//   emit_ecall();
+
+//   // does not return here
+//   emit_jalr(REG_ZR, REG_RA, 0);
+// }
+
+// void implement_lock(uint64_t* context) {
+
+//   if (LOCK == (uint64_t*) 0)
+//     LOCK = context;
+//   else { // add the context to waiting_contexts
+//     if (waiting_contexts != (uint64_t*) 0) {
+//       set_next_context(context, waiting_contexts);
+//       set_prev_context(context, (uint64_t*) 0);
+//       waiting_contexts=context;
+//     } else {
+//       waiting_contexts=context;
+//       set_next_context(context, (uint64_t*) 0);
+//       set_prev_context(context, (uint64_t*) 0);
+//     }
+//     set_status(context, BLOCKED);
+//   }
+
+// }
+
+// void emit_unlock() {
+//   create_symbol_table_entry(GLOBAL_TABLE, string_copy("unlock"),
+//     0, PROCEDURE, VOID_T, 0, code_size);
+
+//   emit_addi(REG_A7, REG_ZR, SYSCALL_UNLOCK);
+
+//   emit_ecall();
+
+//   // does not return here
+//   emit_jalr(REG_ZR, REG_RA, 0);
+// }
+
+// void implement_unlock(uint64_t* context) {
+//   uint64_t* current_waiting_context;
+
+//   current_waiting_context = waiting_contexts;
+
+//   if (LOCK == context){ // unblock all waiting contexts
+//     LOCK = (uint64_t*) 0;
+
+//     // find the last context in waiting_contexts
+//     while (get_next_context(current_waiting_context)!=(uint64_t*)0) {
+//       set_status(current_waiting_context, READY);
+
+//       current_waiting_context = get_next_context(current_waiting_context);
+//     }
+
+//     set_next_context(current_waiting_context, used_contexts);
+
+//     //find the first context in waiting_contexts
+//     while (get_prev_context(current_waiting_context)!=(uint64_t*)0) {
+//       current_waiting_context = get_prev_context(current_waiting_context);
+//     }
+
+//     used_contexts=current_waiting_context;
+//   }
+  
+// }
 
 void emit_write() {
   create_symbol_table_entry(GLOBAL_TABLE, string_copy("write"),
@@ -10145,6 +10230,8 @@ void do_ecall() {
     read_register(REG_A0);
 
     if (a7 != SYSCALL_FORK)
+    if (a7 != SYSCALL_LOCK)
+    if (a7 != SYSCALL_UNLOCK)
     if (a7 != SYSCALL_EXIT) {
       if (a7 != SYSCALL_WAIT)
       if (a7 != SYSCALL_BRK) {
@@ -12666,6 +12753,10 @@ uint64_t handle_system_call(uint64_t* context) {
     implement_fork(context);
   else if (a7 == SYSCALL_WAIT)
     implement_wait(context);
+  // else if (a7 == SYSCALL_LOCK)
+  //   implement_lock(context);
+  // else if (a7 == SYSCALL_UNLOCK)
+  //   implement_unlock(context);
   else if (a7 == SYSCALL_OPENAT)
     implement_openat(context);
   else if (a7 == SYSCALL_EXIT) {
